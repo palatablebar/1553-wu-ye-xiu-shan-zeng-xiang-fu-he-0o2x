@@ -11,6 +11,8 @@
 
 导入 JSON 对象时 `records` 为 1–2500 条单据，`as_of` 为整数工日；默认第 96 日。额度接受 1–60，策略接受 `balanced` 或 `focus`。入站异常保留于第一环节。整批缺少成熟窗口时响应 422 并给出原因。
 
+可在同一请求附带 `supplements`（或 `verified_attachments`、`attachment_reviews` 等等价键）进行补件后双版本复核；每项用 `key` 关联当班单，并给出截止前核实标记/工日、`original` 与 `revised` 两组量测。未核实或 `trial: true` 的内容只保留试算，不改变签发和工位。响应的 `supplement_reviews` 与第 6 环节保存双风险、免复量和未通过原因。
+
 ```sh
 docker compose exec -T app python -m scopebill.entry evaluate --input sample_data/variation_forms_sample.json --capacity 9
 ```

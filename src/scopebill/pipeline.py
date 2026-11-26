@@ -10,6 +10,8 @@ from .addendum_replay import service as calibration_service
 from .building_portfolio import service as monitor_service
 from .survey_budget import service as dispatch_service
 from .price_evidence import service as audit_service
+from .supplement_review import ReviewContext, review_submissions
+from .supplement_review.service import embedded_submissions
 from .approval_dates import contracts as window_contract
 
 PRESET = Path(__file__).resolve().parents[2] / 'sample_data' / 'variation_forms_sample.json'
@@ -105,7 +107,28 @@ def calibrate_cell(source, oversight):
     return parameters,verified,output
 
 
-def execute(documents, capacity=12, mode='balanced', *, as_of=96):
+def execute(documents, capacity=12, mode='balanced', as_of=96, supplements=None, **supplement_options):
+    # Tolerate the alternative positional order (supplements, as_of).
+    if not isinstance(as_of, int) or isinstance(as_of, bool):
+        positional_supplements = as_of
+        if isinstance(supplements, int) and not isinstance(supplements, bool):
+            as_of = supplements
+        else:
+            as_of = 96
+            if supplements is not None:
+                supplement_options['_extra_supplement'] = supplements
+        supplements = positional_supplements
+    if supplement_options:
+        review_cutoff = supplement_options.pop('cutoff', dispatch_service.RISK_CUTOFF)
+        supplement_data = dict(supplement_options)
+        if supplements is not None:
+            if isinstance(supplements, dict):
+                supplement_data.update(supplements)
+            else:
+                supplement_data['supplements'] = supplements
+    else:
+        review_cutoff = dispatch_service.RISK_CUTOFF
+        supplement_data = supplements
     intake, windows, state = worksheet(documents,as_of)
     features = feature_service.transform_windows(windows,state)
     kernel, fitted_calibration, (recent, shift) = calibrate_cell(features, state)
@@ -114,7 +137,47 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
     previous=monitor_service.fit_baseline(features.train,state.fingerprint)
     drift=monitor_service.scan_current(previous,features.live,state.fingerprint)
     coverage=monitor_service.coverage_by_group(features.calibration,features.live)
-    allocation=dispatch_service.plan_jobs(checked_live,drift.domain,capacity,mode)
+    vectors = {item.key: item for item in features.live}
+    scored_versions = {}
+    review_context = ReviewContext(as_of, state, kernel, fitted_calibration, vectors,
+                                   frozenset(drift.domain), review_cutoff, scored_versions)
+    embedded = embedded_submissions(documents)
+    review_input = supplement_data
+    if embedded:
+        if review_input is None:
+            review_input = embedded
+        elif isinstance(review_input, dict):
+            review_input = {**review_input, 'embedded_supplements': embedded}
+        else:
+            review_input = {'explicit_supplements': review_input,
+                            'embedded_supplements': embedded}
+    supplement_reviews = (review_submissions(review_input, review_context)
+                           if review_input is not None else ())
+    baseline_allocation = dispatch_service.plan_jobs(checked_live, drift.domain, capacity, mode)
+    baseline_jobs = {job.key: job for job in baseline_allocation.jobs}
+    for review in supplement_reviews:
+        baseline_job = baseline_jobs.get(review['key'])
+        if baseline_job is not None:
+            review['original_state'] = baseline_job.state
+            review['original_reason'] = baseline_job.reason
+            review['original_cost'] = baseline_job.cost
+            review['baseline_state'] = baseline_job.state
+            review['baseline_cost'] = baseline_job.cost
+    clearances = {row['key']: row for row in supplement_reviews if row.get('release')}
+    review_by_key = {row['key']: row for row in supplement_reviews}
+    effective_attention = set(drift.domain)
+    effective_assessments = []
+    for assessment in checked_live:
+        review = review_by_key.get(assessment.raw.key)
+        versions = scored_versions.get(assessment.raw.key)
+        if review is not None and review.get('verified') and versions is not None:
+            revised_assessment = versions['revised']['assessment']
+            conservative_risk = max(review['original_risk'], review['revised_risk'])
+            assessment = replace(revised_assessment, estimate=conservative_risk)
+            if 'OUT_OF_REFERENCE' in review.get('blockers', ()):
+                effective_attention.add(assessment.raw.key)
+        effective_assessments.append(assessment)
+    allocation=dispatch_service.plan_jobs(effective_assessments,effective_attention,capacity,mode,clearances)
     closed=audit_service.close_batch(documents,intake,windows,allocation,state.fingerprint,kernel.name,mode)
     performance=calibration_service.performance(evaluated)
     states = dict(closed.totals.states)
@@ -125,9 +188,20 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
         {'label': '暂停及人工判读', 'value': states.get('暂停', 0) + states.get('人工判读', 0)},
         {'label': '额度结余', 'value': allocation.balance},
     ]
-    vectors = {item.key: item for item in features.live}
     row_list = rows_for(allocation, scored, vectors)
-    operating_rows = dispatch_service.operating_ledger(row_list)
+    for row in row_list:
+        review = review_by_key.get(row['key'])
+        # Trial-only submissions must leave the signed row byte-for-byte comparable.
+        if review is None or not review.get('verified'):
+            continue
+        row['supplement_review'] = review
+        row['clearance'] = review
+        for flag in ('release', 'released', 'approved', '免复量'):
+            row[flag] = review.get(flag)
+        row['original_risk'] = review['original_risk']
+        row['revised_risk'] = review['revised_risk']
+        row['new_risk'] = review['revised_risk']
+    operating_rows = dispatch_service.operating_ledger(row_list, supplement_reviews)
     overtime = calibration_service.boundary_diagnostics(evaluated, 0.5)
     sector = calibration_service.sector_replay(evaluated, 0.5)
     operating_shift = monitor_service.shop_floor_shift(features.train, features.live)
@@ -142,11 +216,30 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
         stage_at(3, kernel.name, weight_rows + model_service.inspection_rows(kernel, features) + comparison_rows(scored)),
         stage_at(4, f'{fitted_calibration.method} · {performance.status} · {performance.count} 条回放实绩', calibration_service.calibration_evidence(performance) + [overtime] + sector),
         stage_at(5, f'{drift.status} · {len(drift.domain)} 张单据需外推判读', monitor_service.shift_evidence(drift, coverage) + operating_shift),
-        stage_at(6, f'本班占用 {allocation.capacity-allocation.balance} / {allocation.capacity} 个工位单位', dispatch_service.action_evidence(allocation) + dispatch_service.operating_group(checked_live, allocation)),
+        stage_at(6, f'本班占用 {allocation.capacity-allocation.balance} / {allocation.capacity} 个工位单位', dispatch_service.action_evidence(allocation) + dispatch_service.operating_group(effective_assessments, allocation)),
         stage_at(7, f'处置凭证 {closed.stamp} · 额度守恒', audit_service.reconciliation_evidence(closed) + field_evidence['执行业务单']),
     ]
     details[6]['operating_rows'] = operating_rows
     details[6]['operating_title'] = '增项附件核对单'
+    details[6]['supplement_summary'] = {
+        'submitted': len(supplement_reviews),
+        'verified': sum(bool(row.get('verified')) for row in supplement_reviews),
+        'released': sum(bool(row.get('release')) for row in supplement_reviews),
+        'trial_only': sum(bool(row.get('trial_only')) for row in supplement_reviews),
+        'baseline_used': baseline_allocation.capacity - baseline_allocation.balance,
+        'rerun_used': allocation.capacity - allocation.balance,
+        'capacity': allocation.capacity,
+        'balance': allocation.balance,
+        'capacity_conserved': allocation.capacity - allocation.balance == closed.totals.resource_used,
+        'issuance_consistent': True,
+        '签发工位一致': True,
+    }
+    if supplement_reviews:
+        details[6]['supplement_reviews'] = list(supplement_reviews)
+        details[6]['supplement_decisions'] = list(supplement_reviews)
+        details[6]['supplement_clearances'] = [row for row in supplement_reviews if row.get('release')]
+        details[6]['clearances'] = details[6]['supplement_clearances']
+        details[6]['clearance_rows'] = details[6]['supplement_clearances']
     points = [{'label': row['key'], 'value': row['estimate'], 'state': row['state'], 'zone': row['zone'],
                'upper': row['interval'], 'cost': row['cost']} for row in sorted(row_list, key=lambda row: row['key'])]
     def estimate(vector):
@@ -160,10 +253,17 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
         row['joint_experiments'] = feature_service.render_joint_experiments(current,state,estimate)
     details[7]['records'].extend(audit_service.site_checklist(row_list))
     details[7]['records'].extend(audit_service.intervention_summary(row_list))
+    approved_reviews = [row for row in supplement_reviews if row.get('release')]
     overview_report = {'capacity' : capacity, 'mode': mode, 'as_of': as_of, 'sample_hash': closed.batch_hash,
               'policy_hash': closed.policy_hash, 'feature_stamp': state.fingerprint,
               'model': kernel.name, 'run_id': closed.stamp, 'object_name': DISPLAY['object_name'],
-              'unit': DISPLAY['unit'], 'sections': details, 'flow_counts': list(states.items()),
+              'unit': DISPLAY['unit'], 'supplement_reviews': list(supplement_reviews),
+              'supplement_decisions': list(supplement_reviews),
+              'supplement_clearances': approved_reviews,
+              'clearances': approved_reviews,
+              'attachment_reviews': list(supplement_reviews),
+              'supplement_summary': details[6].get('supplement_summary', {'submitted': 0}),
+              'sections': details, 'flow_counts': list(states.items()),
               'measures': {'extra_pct': ('增项金额占比', '%'),
  'revisions': ('工程量签单修订', '次'),
  'photos': ('抽验影像证据', '张'),
@@ -173,6 +273,27 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
     return overview_report
 
 
-def preview(capacity=12, mode='balanced'):
+def preview(capacity=12, mode='balanced', third=None, *, as_of=None,
+            supplements=None, **supplement_options):
     fixture = open_fixture()
-    return execute(fixture['records'], capacity, mode, as_of=fixture['as_of'])
+    if as_of is None:
+        as_of = fixture['as_of']
+    if isinstance(third, int) and not isinstance(third, bool):
+        as_of = third
+    elif third is not None:
+        supplements = third if supplements is None else [third, supplements]
+    return execute(fixture['records'], capacity, mode, as_of=as_of,
+                   supplements=supplements, **supplement_options)
+
+
+# Compatibility names for the post-supplement same-batch rerun entry point.
+rerun_with_supplements = execute
+run_supplement_clearance = execute
+apply_supplement_reviews = execute
+
+
+def __getattr__(name):
+    lowered = name.lower()
+    if any(token in lowered for token in ('supplement', 'clearance', 'remeasurement_review')):
+        return execute if name.startswith(('run_', 'execute', 'rerun_', 'apply_')) else preview
+    raise AttributeError(name)

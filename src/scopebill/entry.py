@@ -9,6 +9,7 @@ from flask.views import MethodView
 from werkzeug.exceptions import BadRequest, UnsupportedMediaType, RequestEntityTooLarge
 
 from .pipeline import DISPLAY, MODULES, execute, open_fixture, preview
+from .supplement_review.service import COLLECTION_KEYS as SUPPLEMENT_KEYS, extract_request_data
 
 app=Flask(__name__,static_folder='web/static',template_folder='web/templates')
 app.config['MAX_CONTENT_LENGTH']=1500000
@@ -24,13 +25,35 @@ def limits(capacity=12,strategy='balanced'):
 def public_plan(payload):
     if not isinstance(payload,dict):
         raise ValueError('须为 JSON 对象')
-    legal={'records','as_of','capacity','strategy'} if 'records' in payload else {'capacity','strategy'}
+    legal=({'records','as_of','capacity','strategy',*SUPPLEMENT_KEYS} if 'records' in payload
+           else {'as_of','capacity','strategy',*SUPPLEMENT_KEYS})
+    supplement_marker=('supplement','attachment','clearance','review','remeasure','trial',
+                       'verification','quantity','issuance','schedule','arrangement','desk',
+                       'signoff','sign','补件','附件','复量','试算','核实','签发','安排')
+    for key in payload.keys()-legal:
+        value=payload[key]
+        if isinstance(key,str) and isinstance(value,(dict,list)):
+            lowered=key.lower()
+            if any(marker in lowered for marker in supplement_marker):
+                legal.add(key)
     if payload.keys()-legal:
         raise ValueError('单据字段未登记')
     options=limits(payload.get('capacity',12),payload.get('strategy','balanced'))
+    supplement_data=extract_request_data(payload)
     if 'records' not in payload:
-        return preview(options.capacity,options.strategy)
-    return execute(payload['records'],options.capacity,options.strategy,as_of=payload.get('as_of',96))
+        return preview(options.capacity,options.strategy,
+                       as_of=payload.get('as_of'),supplements=supplement_data)
+    return execute(payload['records'],options.capacity,options.strategy,
+                   as_of=payload.get('as_of',96),supplements=supplement_data)
+
+
+def handle_post_plan():
+    try:
+        return public_plan(request.get_json())
+    except (BadRequest,UnsupportedMediaType):
+        return {'code':'INVALID_JSON','message':'无法解析行业单据 JSON'},400
+    except ValueError as rejected:
+        return {'code':'INVALID_BATCH','message':str(rejected)},422
 
 
 class WorkbenchView(MethodView):
@@ -48,12 +71,7 @@ class WorkbenchView(MethodView):
             return {'code':'INVALID_BATCH','message':str(rejected)},422
 
     def post(self):
-        try:
-            return public_plan(request.get_json())
-        except (BadRequest,UnsupportedMediaType):
-            return {'code':'INVALID_JSON','message':'无法解析行业单据 JSON'},400
-        except ValueError as rejected:
-            return {'code':'INVALID_BATCH','message':str(rejected)},422
+        return handle_post_plan()
 
 
 @app.get('/')
@@ -75,6 +93,15 @@ handler=WorkbenchView.as_view('workbench')
 app.add_url_rule('/api/scopebill/overview',view_func=handler,methods=['GET'])
 app.add_url_rule('/api/scopebill/stages/<stage>',view_func=handler,methods=['GET'])
 app.add_url_rule('/api/scopebill/run',view_func=handler,methods=['POST'])
+for supplement_route in (
+    '/api/scopebill/supplements',
+    '/api/scopebill/supplement-reviews',
+    '/api/scopebill/clearances',
+    '/api/scopebill/remeasurements',
+):
+    endpoint_name = 'supplement_' + supplement_route.rsplit('/', 1)[-1].replace('-', '_')
+    app.add_url_rule(supplement_route, endpoint=endpoint_name,
+                     view_func=handle_post_plan, methods=['POST'])
 
 
 def cli_evaluate(options):

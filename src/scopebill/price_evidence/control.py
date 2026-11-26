@@ -41,7 +41,7 @@ def register_price_evidence(measurements, estimate):
 def document_control(rows):
     register = []
     for row in rows:
-        if row['state'] not in {'已分派', '暂停', '人工判读'}:
+        if row['state'] not in {'已分派', '暂停', '人工判读', '免复量'}:
             continue
         note = register_price_evidence(row['measurements'], row['estimate'])
         register.append({'单号': row['key'], '区段': row['zone'], '处置': row['state'], **note})

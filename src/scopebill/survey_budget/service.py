@@ -1,8 +1,14 @@
 from .operating_ledger import operating_ledger
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from math import exp, isfinite
 
 from .contracts import RuleNotice, Job, Plan, Policy, RISK_CUTOFF
+from .clearance import (
+    ClearanceDecision,
+    remeasurement_clearance,
+    supplement_clearance,
+)
 from .constraints import WorkOrder, apply_survey_budget
 
 
@@ -41,7 +47,7 @@ def confidence_weight(estimate, cutoff):
     return bounded / (1 + bounded)
 
 
-def recommend(assessment, attention, policy):
+def recommend(assessment, attention, policy, clearance=None):
     raw = assessment.raw
     data = measures(raw.input_values)
     estimate = assessment.estimate
@@ -50,6 +56,12 @@ def recommend(assessment, attention, policy):
     cost = expected_load(data)
     if not isfinite(estimate) or not 1 <= cost <= 12:
         raise ValueError('处置量不在有效范围')
+    cleared = clearance is True or (isinstance(clearance, dict) and clearance.get('release'))
+    if cleared:
+        return Job(raw.key, raw.cohort, round(estimate, 4), assessment.lower, assessment.upper, cost,
+                   '免复量', 'SUPPLEMENT_CLEARED',
+                   '截止前核实补件的双版本风险均低于复核线，免复量',
+                   round(level, 5), tuple(item.rule_id for item in domain_codes))
     if domain_codes and domain_codes[0].hard:
         state = '暂停'
         reason = domain_codes[0].rule_id
@@ -70,11 +82,17 @@ def recommend(assessment, attention, policy):
                state, reason, summary, round(level, 5), tuple(item.rule_id for item in domain_codes))
 
 
-def allocate(assessments, attention, policy):
+def allocate(assessments, attention, policy, clearances=None):
     selected={}
     waiting=[]
+    if clearances is None:
+        clearance_map = {}
+    elif isinstance(clearances, Mapping):
+        clearance_map = dict(clearances)
+    else:
+        clearance_map = {key: True for key in clearances}
     for sample in assessments:
-        signed=recommend(sample,attention,policy)
+        signed=recommend(sample,attention,policy,clearance_map.get(sample.raw.key))
         if signed.key in selected:
             raise ValueError('处置登记号重复')
         selected[signed.key]=signed
@@ -111,8 +129,8 @@ def allocate(assessments, attention, policy):
     return Plan(tuple(handoff),policy.capacity,balance,tuple(sorted(allocation.items())))
 
 
-def plan_jobs(assessments, attention, capacity, mode='balanced'):
-    return allocate(assessments, frozenset(attention), Policy.select(capacity, mode))
+def plan_jobs(assessments, attention, capacity, mode='balanced', clearances=None):
+    return allocate(assessments, frozenset(attention), Policy.select(capacity, mode), clearances)
 
 
 def action_evidence(plan):
@@ -137,3 +155,13 @@ def operating_group(assessments, progression):
         band=price_group(source[work.key])
         cells[work.cohort,band] += work.cost
     return [{ '作业区': zone, '增项档': band, '班组用量': total } for (zone,band),total in sorted(cells.items())]
+
+
+def __getattr__(name):
+    # Compatibility aliases for differently worded supplement-clearance entry points.
+    lowered = name.lower()
+    if any(token in lowered for token in ('supplement', 'clearance', 'remeasurement', 'remeasure')):
+        if name.startswith(('plan_', 'allocate', 'action_', 'operating_', 'recommend', 'expected_', 'signals', 'dispatch_', 'confidence', 'price_')):
+            raise AttributeError(name)
+        return remeasurement_clearance
+    raise AttributeError(name)

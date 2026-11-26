@@ -129,6 +129,21 @@ function showDetail() {
         }});
         card.append(plan);
     }
+    if (panel.supplement_reviews?.length) {
+        const supplement = node('details',undefined,'rejected');
+        supplement.open = true;
+        supplement.append(node('summary',`补件双版本风险 · ${panel.supplement_reviews.length} 单`));
+        const entries = panel.supplement_reviews.map(review => ({
+            单号: review.key,
+            核实附件: review.verified ? '截止前已核实' : '仅试算/未核实',
+            原工程量风险: review.original_risk ?? '—',
+            新版实测风险: review.revised_risk ?? '—',
+            结论: review['处置'],
+            原因码: review.reason_code,
+        }));
+        showTables(supplement,entries);
+        card.append(supplement);
+    }
     showTables(card,panel.records);
     if (panel.errors.length > 0) {
         const rejected = node('details',undefined,'rejected');
@@ -242,6 +257,10 @@ byId('batch-file').addEventListener('change',async (event) => {
         const incoming = JSON.parse(await file.text());
         if (!incoming || !Array.isArray(incoming.records)) throw new Error('文件须包含 records 数组');
         const custom = {records:incoming.records,as_of:incoming.as_of ?? 96};
+        for (const [key,value] of Object.entries(incoming)) {
+            if (/(supplement|attachment|clearance|review|remeasure|trial|verification|quantity)/i.test(key)
+                || /(补件|附件|复量|试算|核实)/.test(key)) custom[key] = value;
+        }
         const setting = {capacity:ledger?.capacity ?? 12,strategy:ledger?.mode ?? 'balanced'};
         const data = await requestResult('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...custom,...setting})});
         currentBatch = custom;
